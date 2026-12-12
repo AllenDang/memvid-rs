@@ -447,7 +447,12 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let mut manager = ModelManager::new(Some(temp_dir.path().to_path_buf())).unwrap();
 
-        assert!(!manager.is_cached("all-MiniLM-L6-v2"));
+        // A fresh manager only reports the model as cached when it finds an
+        // existing HuggingFace download on this machine.
+        assert_eq!(
+            manager.is_cached("all-MiniLM-L6-v2"),
+            ModelManager::resolve_hf_hub_cache("sentence-transformers/all-MiniLM-L6-v2").is_some()
+        );
 
         let model_path = manager.download_model("all-MiniLM-L6-v2").await.unwrap();
         assert!(model_path.exists());
