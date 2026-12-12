@@ -812,12 +812,8 @@ impl EmbeddingModel {
     ///
     /// Use this for search queries. For document/chunk indexing, use `encode()` instead.
     pub fn encode_query(&mut self, text: &str) -> Result<Embedding> {
-        if self.query_prefix.is_empty() {
-            self.encode(text)
-        } else {
-            let prefixed = format!("{}{}", self.query_prefix, text);
-            self.encode(&prefixed)
-        }
+        let text = format!("{}{}", self.query_prefix, flatten_whitespace(text));
+        self.encode_exact(&text)
     }
 
     /// Generate embedding for a single text using BERT inference or remote API.
@@ -825,15 +821,12 @@ impl EmbeddingModel {
     /// Prepends the document prefix (if configured) for indexing use cases.
     /// For search queries, use `encode_query()` instead.
     pub fn encode(&mut self, text: &str) -> Result<Embedding> {
-        // Apply document prefix if configured
-        let prefixed;
-        let text = if !self.document_prefix.is_empty() {
-            prefixed = format!("{}{}", self.document_prefix, text);
-            prefixed.as_str()
-        } else {
-            text
-        };
+        let text = format!("{}{}", self.document_prefix, flatten_whitespace(text));
+        self.encode_exact(&text)
+    }
 
+    /// Embed `text` exactly as given: no prefix, no whitespace flattening.
+    fn encode_exact(&mut self, text: &str) -> Result<Embedding> {
         // Check cache first
         if let Some(cached) = self.cache.get(text) {
             log::trace!("Using cached embedding");
@@ -873,17 +866,12 @@ impl EmbeddingModel {
     ///
     /// Prepends the document prefix (if configured) to each text for indexing use cases.
     pub fn encode_batch(&mut self, texts: &[String]) -> Result<Vec<Embedding>> {
-        // Apply document prefix if configured
-        let prefixed_texts;
-        let texts = if !self.document_prefix.is_empty() {
-            prefixed_texts = texts
-                .iter()
-                .map(|t| format!("{}{}", self.document_prefix, t))
-                .collect::<Vec<_>>();
-            prefixed_texts.as_slice()
-        } else {
-            texts
-        };
+        // Apply document prefix if configured, to whitespace-flattened text
+        let prepared: Vec<String> = texts
+            .iter()
+            .map(|t| format!("{}{}", self.document_prefix, flatten_whitespace(t)))
+            .collect();
+        let texts = prepared.as_slice();
 
         if self.api_client.is_some() {
             // Remote API path: batch into config.batch_size-sized API calls
@@ -1279,9 +1267,35 @@ pub struct CacheStats {
     pub estimated_memory_mb: f32,
 }
 
+
+/// Collapse every run of whitespace (line breaks included) to one space and
+/// trim the ends, for text about to be embedded. The stored chunk text is
+/// untouched.
+///
+/// Last-token-pooled models such as e5-mistral-7b-instruct read the whole
+/// text from its final token, and line breaks distort it badly. Measured on a
+/// real Apple Notes index (2026-12-12, e5-mistral via vLLM): a "Christmas
+/// List" note scored 0.42 against "holiday shopping list" as stored, 0.63
+/// with its line breaks turned into spaces, and -0.07 (the same for every
+/// query) when it ended in a line break. Flattened, it went from rank 27 of
+/// 602 chunks to rank 1. Mean-pooled models (BERT) are unaffected by this.
+pub fn flatten_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flatten_whitespace_collapses_line_breaks_and_trims() {
+        assert_eq!(
+            flatten_whitespace("N:128\nChristmas List\n\nNew headphones (mom)\t Indoor shoes\n"),
+            "N:128 Christmas List New headphones (mom) Indoor shoes"
+        );
+        assert_eq!(flatten_whitespace("  \n "), "");
+        assert_eq!(flatten_whitespace("already flat"), "already flat");
+    }
 
     #[tokio::test]
     async fn test_embedding_config_default() {
