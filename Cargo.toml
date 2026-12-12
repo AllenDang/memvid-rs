@@ -37,9 +37,9 @@ imageproc = "0.25"  # Additional image processing algorithms
 ffmpeg-next = "8.1"  # Static FFmpeg - handles everything (8.1 required for FFmpeg 7.2+)
 
 # Machine learning and embedding models - COMPLETE ML STACK
-candle-core = "0.8"  # Base candle support, GPU features added conditionally
-candle-nn = "0.8"
-candle-transformers = "0.8"
+candle-core = "0.11.1"  # Base candle support, GPU features added conditionally
+candle-nn = "0.11.1"
+candle-transformers = "0.11.1"
 tokenizers = "0.20"  # SentenceTransformer tokenization
 hf-hub = "0.3"             # HuggingFace model downloading
 safetensors = "0.4"        # Model weight loading
