@@ -1,11 +1,14 @@
 [package]
 name = "memvid-rs"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2024"
-authors = ["AllenDang <allengnr@gmail.com>"]
-description = "High-performance QR code video encoding for text storage and semantic retrieval"
+authors = [
+    "AllenDang <allengnr@gmail.com>",
+    "Bart Jenkins <saasmgr-memvidrs@picoforge.com>",
+]
+description = "High-performance QR code video encoding for text storage and semantic retrieval. ProRes lossless codec, Metal GPU acceleration, remote embedding API support."
 license = "MIT"
-repository = "https://github.com/AllenDang/memvid-rs"
+repository = "https://github.com/bjenkinsgit/memvid-rs"
 keywords = ["qr", "video", "search", "encoding", "ai"]
 categories = ["multimedia::video", "text-processing", "database"]
 
@@ -20,22 +23,23 @@ rayon = "1.10"
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+toml = "0.8"
 
 # QR code generation and decoding
 qrcode = "0.14"  # Latest version with improved error recovery
-rqrr = "0.9"     # Latest version with better decoding performance
+rqrr = "0.10"    # Bumped from 0.9 so the internal lru dep also moves to 0.16 (closes Dependabot GHSA-rhfx-m35p-ff5j)
 
 # Image processing - PURE RUST
 image = "0.25"   # Pure Rust image processing
 imageproc = "0.25"  # Additional image processing algorithms
 
 # Video processing - Static FFmpeg for all formats
-ffmpeg-next = "7.1"  # Static FFmpeg - handles everything
+ffmpeg-next = "8.1"  # Static FFmpeg - handles everything (8.1 required for FFmpeg 7.2+)
 
 # Machine learning and embedding models - COMPLETE ML STACK
-candle-core = "0.8"  # Base candle support, GPU features added conditionally
-candle-nn = "0.8"
-candle-transformers = "0.8"
+candle-core = "0.11.1"  # Base candle support, GPU features added conditionally
+candle-nn = "0.11.1"
+candle-transformers = "0.11.1"
 tokenizers = "0.20"  # SentenceTransformer tokenization
 hf-hub = "0.3"             # HuggingFace model downloading
 safetensors = "0.4"        # Model weight loading
@@ -50,8 +54,8 @@ instant-distance = "0.6"   # Fast approximate nearest neighbor search
 rusqlite = { version = "0.32", features = ["bundled"] }  # Embedded SQLite database - zero system deps
 
 # PDF processing - Built-in by default
-pdf-extract = "0.9"  # Text extraction
-lopdf = "0.36"       # PDF operations
+pdf-extract = "0.12" # Text extraction
+lopdf = "0.42"       # PDF operations (0.42+ fixes RUSTSEC-2026-0187 nested-object stack overflow)
 
 # Text processing
 regex = "1.11"
@@ -90,7 +94,7 @@ ndarray = "0.16"
 half = "2.4"         # Half-precision float support
 
 # Performance and caching
-lru = "0.12"         # LRU cache for frame caching
+lru = "0.16"         # LRU cache for frame caching
 
 [dev-dependencies]
 criterion = "0.5"    # Performance testing

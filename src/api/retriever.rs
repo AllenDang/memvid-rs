@@ -69,6 +69,9 @@ impl MemvidRetriever {
         // Initialize video decoder
         let video_decoder = VideoDecoder::new()?;
 
+        // Suppress swscaler/libav* warnings (default: error level)
+        Config::default().video.apply_library_log_level();
+
         // Initialize QR decoder
         let qr_decoder = QrDecoder::new();
 
@@ -95,12 +98,79 @@ impl MemvidRetriever {
         })
     }
 
+    /// Create a new retriever with an explicit Config for model configuration.
+    ///
+    /// This allows the caller to specify a custom BERT model name via `Config.ml.model_name`,
+    /// which takes precedence over the `MEMVID_MODEL_NAME` env var and the hardcoded default.
+    pub async fn new_with_config<P1: AsRef<Path>, P2: AsRef<Path>>(
+        video_file: P1,
+        database_file: P2,
+        config: Option<Config>,
+    ) -> Result<Self> {
+        let config = config.unwrap_or_default();
+        let video_path = video_file.as_ref().to_string_lossy().to_string();
+        let database_path = database_file.as_ref().to_string_lossy().to_string();
+
+        // Verify files exist
+        if !video_file.as_ref().exists() {
+            return Err(MemvidError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("Video file not found: {}", video_path),
+            )));
+        }
+
+        if !database_file.as_ref().exists() {
+            return Err(MemvidError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("Database file not found: {}", database_path),
+            )));
+        }
+
+        // Initialize database connection
+        let database = Database::new(&database_path)?;
+
+        // Initialize video decoder
+        let video_decoder = VideoDecoder::new()?;
+
+        // Suppress swscaler/libav* warnings per config
+        config.video.apply_library_log_level();
+
+        // Initialize QR decoder
+        let qr_decoder = QrDecoder::new();
+
+        // Initialize embedding model using Config.ml settings
+        let embedding_config = EmbeddingConfig::from_ml_config(&config.ml);
+        let embedding_model = EmbeddingModel::new(embedding_config).await?;
+
+        let model_display = config.ml.embedding_api_model.as_deref()
+            .filter(|_| config.ml.embedding_api_url.is_some())
+            .unwrap_or(&config.ml.model_name);
+        log::info!(
+            "MemvidRetriever initialized for {} with database {} (model: {})",
+            video_path,
+            database_path,
+            model_display,
+        );
+
+        Ok(Self {
+            config,
+            video_path,
+            database_path,
+            database,
+            video_decoder,
+            qr_decoder,
+            frame_cache: LruCache::new(std::num::NonZeroUsize::new(1000).unwrap()),
+            embedding_model,
+            index_manager: None,
+        })
+    }
+
     /// Search in the video content using semantic similarity
     pub async fn search(&mut self, query: &str, top_k: usize) -> Result<Vec<(f32, String)>> {
         log::info!("Searching for: '{}' (top {})", query, top_k);
 
-        // Generate embedding for the query
-        let query_embedding = self.embedding_model.encode(query)?;
+        // Generate embedding for the query (uses query prefix for asymmetric models)
+        let query_embedding = self.embedding_model.encode_query(query)?;
 
         // If we have an index manager, use semantic search
         if let Some(ref index_manager) = self.index_manager {
@@ -166,13 +236,6 @@ impl MemvidRetriever {
 
         let mut results = Vec::new();
 
-        // Extract frame numbers for smart prefetching BEFORE processing chunks
-        let frame_numbers_for_prefetch: Vec<u32> = valid_chunks
-            .iter()
-            .filter_map(|chunk| chunk.frame)
-            .take(5)
-            .collect();
-
         for chunk in valid_chunks {
             if let Some(ref chunk_embedding) = chunk.embedding {
                 let similarity = self.compute_cosine_similarity(&query_embedding, chunk_embedding);
@@ -189,26 +252,82 @@ impl MemvidRetriever {
             results.len(),
             query
         );
-        log::info!("Found {} results for query '{}'", results.len(), query);
 
-        // 🧠 LLM-OPTIMIZED PREFETCHING: Prefetch relevant frames to improve performance
-        // In LLM scenarios, prefetching helps with follow-up queries and context
-        if !results.is_empty() && frame_numbers_for_prefetch.len() > 1 {
-            // Use conservative prefetching for LLM scenarios
-            let limited_prefetch: Vec<u32> = frame_numbers_for_prefetch
-                .into_iter()
-                .take(3) // Only prefetch top 3 most relevant frames
-                .collect();
+        Ok(results)
+    }
 
-            if !limited_prefetch.is_empty() {
-                log::debug!(
-                    "🧠 LLM-optimized prefetching {} most relevant frames",
-                    limited_prefetch.len()
-                );
-                // Use the proper prefetch method that updates the cache
-                self.prefetch_frames(limited_prefetch).await?;
+    /// Encode a query string into an embedding vector.
+    ///
+    /// Useful when you want to embed once and search multiple retrievers
+    /// via [`search_by_embedding`] without re-computing the embedding.
+    pub fn encode_query(&mut self, query: &str) -> Result<Vec<f32>> {
+        self.embedding_model.encode_query(query)
+    }
+
+    /// Search using a pre-computed query embedding, skipping the encode step.
+    ///
+    /// This is identical to [`search`] but accepts an already-encoded embedding
+    /// vector instead of a query string. Use this when searching multiple
+    /// retrievers with the same query to avoid redundant embedding API calls.
+    pub async fn search_by_embedding(
+        &mut self,
+        query_embedding: &[f32],
+        top_k: usize,
+    ) -> Result<Vec<(f32, String)>> {
+        log::info!("Searching by pre-computed embedding (top {})", top_k);
+
+        // If we have an index manager, use semantic search
+        if let Some(ref index_manager) = self.index_manager {
+            let embedding_vec = query_embedding.to_vec();
+            let search_results = index_manager.search(&embedding_vec, top_k)?;
+            let mut results = Vec::new();
+
+            for result in search_results {
+                if let Some(chunk) = index_manager.get_chunk_by_id(result.id) {
+                    let score = 1.0 - result.distance;
+                    results.push((score, chunk.text.clone()));
+                }
+            }
+
+            return Ok(results);
+        }
+
+        // Check if chunks have stored embeddings for true semantic search
+        let all_chunks = self.database.search_chunks("", top_k * 10)?;
+        let chunks_with_embeddings: Vec<_> = all_chunks
+            .iter()
+            .filter(|chunk| chunk.embedding.is_some())
+            .collect();
+
+        if chunks_with_embeddings.is_empty() {
+            return Err(crate::error::MemvidError::MachineLearning(
+                "No semantic embeddings available in database. Refusing keyword fallback to avoid misleading results. Please re-encode video with embeddings enabled.".to_string()
+            ));
+        }
+
+        // Get all chunks with embeddings for semantic comparison
+        let chunks_with_embeddings = self.database.search_chunks("", top_k * 50)?;
+        let valid_chunks: Vec<_> = chunks_with_embeddings
+            .into_iter()
+            .filter(|chunk| chunk.embedding.is_some())
+            .collect();
+
+        if valid_chunks.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let mut results = Vec::new();
+
+        for chunk in valid_chunks {
+            if let Some(ref chunk_embedding) = chunk.embedding {
+                let similarity = self.compute_cosine_similarity(query_embedding, chunk_embedding);
+                results.push((similarity, chunk.text));
             }
         }
+
+        // Sort by similarity score (descending) and take top_k
+        results.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+        results.truncate(top_k);
 
         Ok(results)
     }
@@ -221,8 +340,8 @@ impl MemvidRetriever {
     ) -> Result<Vec<SearchResult>> {
         log::info!("Searching with metadata for: '{}' (top {})", query, top_k);
 
-        // Generate embedding for the query
-        let query_embedding = self.embedding_model.encode(query)?;
+        // Generate embedding for the query (uses query prefix for asymmetric models)
+        let query_embedding = self.embedding_model.encode_query(query)?;
 
         // If we have an index manager, use semantic search
         if let Some(ref index_manager) = self.index_manager {
@@ -390,8 +509,8 @@ impl MemvidRetriever {
             .extract_frame(&self.video_path, frame_number)
             .await?;
 
-        // Decode QR code from frame
-        let qr_result = self.qr_decoder.decode_image(&frame_image)?;
+        // Decode QR code from frame (with preprocessing fallbacks for compression artifacts)
+        let qr_result = self.qr_decoder.decode_with_preprocessing(&frame_image)?;
         let content = qr_result.text;
 
         // Cache the result
@@ -442,7 +561,7 @@ impl MemvidRetriever {
                         .extract_frame(&video_path, frame_number)
                         .await?;
                     let qr_decoder = QrDecoder::new();
-                    let qr_result = qr_decoder.decode_image(&frame_image)?;
+                    let qr_result = qr_decoder.decode_with_preprocessing(&frame_image)?;
                     Ok::<(u32, String), MemvidError>((frame_number, qr_result.text))
                 });
                 tasks.push(task);
@@ -508,7 +627,7 @@ impl MemvidRetriever {
             .video_decoder
             .extract_frame(&self.video_path, frame_number)
             .await?;
-        let qr_result = self.qr_decoder.decode_image(&frame_image)?;
+        let qr_result = self.qr_decoder.decode_with_preprocessing(&frame_image)?;
         Ok(qr_result.text)
     }
 

@@ -3,8 +3,8 @@
 //! Command-line interface for the memvid-rs library.
 
 use clap::{Parser, Subcommand};
-use memvid_rs::{MemvidEncoder, MemvidRetriever};
-use std::path::PathBuf;
+use memvid_rs::{Config, MemvidEncoder, MemvidRetriever};
+use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
 #[command(name = "memvid-rs")]
@@ -13,6 +13,28 @@ use std::path::PathBuf;
 )]
 #[command(version)]
 struct Cli {
+    /// TOML config file with embedding, chunking, QR, and search settings.
+    /// Required for indexes built with remote embeddings. Without this flag,
+    /// defaults to local BERT (all-MiniLM-L6-v2, 384-dim).
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+
+    /// Override: remote embedding API URL (takes priority over config file and EMBEDDING_API_URL env var)
+    #[arg(long, global = true, hide_short_help = true)]
+    embedding_api_url: Option<String>,
+
+    /// Override: remote embedding model name (takes priority over config file and EMBEDDING_API_MODEL env var)
+    #[arg(long, global = true, hide_short_help = true)]
+    embedding_api_model: Option<String>,
+
+    /// Override: query prefix for asymmetric/instruction-tuned models (takes priority over config file)
+    #[arg(long, global = true, hide_short_help = true)]
+    query_prefix: Option<String>,
+
+    /// Override: document prefix for asymmetric/instruction-tuned models (takes priority over config file)
+    #[arg(long, global = true, hide_short_help = true)]
+    document_prefix: Option<String>,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -25,13 +47,9 @@ enum Commands {
         #[arg(required = true)]
         inputs: Vec<PathBuf>,
 
-        /// Output video file
-        #[arg(short, long, default_value = "memory.mp4")]
+        /// Output base path (e.g. "memory" → memory.mp4 + memory_index.db)
+        #[arg(short, long, default_value = "memory")]
         output: PathBuf,
-
-        /// Output index file (SQLite database)
-        #[arg(short, long, default_value = "memory_index.db")]
-        index: PathBuf,
 
         /// Chunk size in characters
         #[arg(long, default_value = "1024")]
@@ -44,42 +62,27 @@ enum Commands {
 
     /// Search within a QR code video
     Search {
-        /// Video file to search
-        #[arg(short, long)]
-        video: PathBuf,
-
-        /// Index file (SQLite database)
-        #[arg(short, long)]
-        index: PathBuf,
-
         /// Search query
         query: String,
 
-        /// Number of results to return
-        #[arg(short = 'k', long, default_value = "5")]
-        top_k: usize,
+        /// Knowledge base file (e.g. "notes", "notes.mp4", or "/path/to/notes")
+        file: PathBuf,
+
+        /// Number of results (default: 5, or search.max_results from config)
+        #[arg(short = 'k', long)]
+        top_k: Option<usize>,
     },
 
     /// Interactive chat with your documents
     Chat {
-        /// Video file
-        #[arg(short, long)]
-        video: PathBuf,
-
-        /// Index file (SQLite database)
-        #[arg(short, long)]
-        index: PathBuf,
+        /// Knowledge base file (e.g. "notes", "notes.mp4", or "/path/to/notes")
+        file: PathBuf,
     },
 
     /// Add new content to existing knowledge base (incremental update)
     Append {
-        /// Existing video file to append to
-        #[arg(short, long)]
-        video: PathBuf,
-
-        /// Existing index file (SQLite database)
-        #[arg(short, long)]
-        index: PathBuf,
+        /// Existing knowledge base file (e.g. "notes", "notes.mp4", or "/path/to/notes")
+        file: PathBuf,
 
         /// New input file(s) to add
         #[arg(required = true)]
@@ -88,18 +91,71 @@ enum Commands {
 
     /// Store LLM conversation history to knowledge base
     AppendConversation {
-        /// Existing video file to append to
-        #[arg(short, long)]
-        video: PathBuf,
-
-        /// Existing index file (SQLite database)
-        #[arg(short, long)]
-        index: PathBuf,
+        /// Existing knowledge base file (e.g. "notes", "notes.mp4", or "/path/to/notes")
+        file: PathBuf,
 
         /// Conversation history file (JSON format: [{"human": "...", "assistant": "..."}])
         #[arg(short, long)]
         conversation_file: PathBuf,
     },
+}
+
+/// Resolve a base path into (video_path, index_path).
+///
+/// - "foo"       → ("foo.mp4", "foo_index.db")
+/// - "foo.mp4"   → ("foo.mp4", "foo_index.db")
+/// - "/path/foo" → ("/path/foo.mp4", "/path/foo_index.db")
+fn resolve_paths(file: &Path) -> (PathBuf, PathBuf) {
+    let base = if file.extension().and_then(|e| e.to_str()) == Some("mp4") {
+        file.with_extension("")
+    } else {
+        file.to_path_buf()
+    };
+    let video = base.with_extension("mp4");
+    let index = base.with_file_name(format!(
+        "{}_index.db",
+        base.file_name().unwrap().to_string_lossy()
+    ));
+    (video, index)
+}
+
+/// Build a Config with priority: CLI flags > env vars > config file > defaults.
+fn build_config(cli: &Cli) -> Result<Config, Box<dyn std::error::Error>> {
+    let mut config = match &cli.config {
+        Some(path) => {
+            eprintln!("Loading config from: {}", path.display());
+            Config::from_toml_file(path)?
+        }
+        None => Config::default(),
+    };
+
+    // Env var fallbacks (only if not already set by config file)
+    if config.ml.embedding_api_url.is_none() {
+        if let Ok(url) = std::env::var("EMBEDDING_API_URL") {
+            config.ml.embedding_api_url = Some(url);
+        }
+    }
+    if config.ml.embedding_api_model.is_none() {
+        if let Ok(model) = std::env::var("EMBEDDING_API_MODEL") {
+            config.ml.embedding_api_model = Some(model);
+        }
+    }
+
+    // CLI flags override everything
+    if let Some(ref url) = cli.embedding_api_url {
+        config.ml.embedding_api_url = Some(url.clone());
+    }
+    if let Some(ref model) = cli.embedding_api_model {
+        config.ml.embedding_api_model = Some(model.clone());
+    }
+    if let Some(ref prefix) = cli.query_prefix {
+        config.ml.embedding_query_prefix = Some(prefix.clone());
+    }
+    if let Some(ref prefix) = cli.document_prefix {
+        config.ml.embedding_document_prefix = Some(prefix.clone());
+    }
+
+    Ok(config)
 }
 
 #[tokio::main]
@@ -108,41 +164,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init();
 
     let cli = Cli::parse();
+    let config = build_config(&cli)?;
 
     match cli.command {
         Commands::Encode {
             inputs,
             output,
-            index,
-            chunk_size: _,
-            overlap: _,
+            chunk_size,
+            overlap,
         } => {
-            encode_command(inputs, output, index).await?;
+            let (video, index) = resolve_paths(&output);
+            encode_command(inputs, video, index, chunk_size, overlap, config).await?;
         }
         Commands::Search {
-            video,
-            index,
             query,
+            file,
             top_k,
         } => {
-            search_command(video, index, query, top_k).await?;
+            let (video, index) = resolve_paths(&file);
+            let k = top_k.unwrap_or(config.search.max_results);
+            search_command(video, index, query, k, config).await?;
         }
-        Commands::Chat { video, index } => {
-            chat_command(video, index).await?;
+        Commands::Chat { file } => {
+            let (video, index) = resolve_paths(&file);
+            chat_command(video, index, config).await?;
         }
-        Commands::Append {
-            video,
-            index,
-            inputs,
-        } => {
-            append_command(video, index, inputs).await?;
+        Commands::Append { file, inputs } => {
+            let (video, index) = resolve_paths(&file);
+            append_command(video, index, inputs, config).await?;
         }
         Commands::AppendConversation {
-            video,
-            index,
+            file,
             conversation_file,
         } => {
-            append_conversation_command(video, index, conversation_file).await?;
+            let (video, index) = resolve_paths(&file);
+            append_conversation_command(video, index, conversation_file, config).await?;
         }
     }
 
@@ -153,10 +209,16 @@ async fn encode_command(
     inputs: Vec<PathBuf>,
     output: PathBuf,
     index: PathBuf,
+    chunk_size: usize,
+    overlap: usize,
+    mut config: Config,
 ) -> Result<(), Box<dyn std::error::Error>> {
     println!("🎬 Starting memvid encoding...");
 
-    let mut encoder = MemvidEncoder::new(None).await?;
+    config.chunking.chunk_size = chunk_size;
+    config.chunking.overlap = overlap;
+
+    let mut encoder = MemvidEncoder::new(Some(config)).await?;
 
     for input in inputs {
         println!("📄 Processing: {}", input.display());
@@ -212,10 +274,11 @@ async fn search_command(
     index: PathBuf,
     query: String,
     top_k: usize,
+    config: Config,
 ) -> Result<(), Box<dyn std::error::Error>> {
     println!("🔍 Searching for: \"{}\"", query);
 
-    let mut retriever = MemvidRetriever::new(&video, &index).await?;
+    let mut retriever = MemvidRetriever::new_with_config(&video, &index, Some(config)).await?;
     let results = retriever.search(&query, top_k).await?;
 
     if results.is_empty() {
@@ -235,12 +298,17 @@ async fn search_command(
     Ok(())
 }
 
-async fn chat_command(video: PathBuf, index: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+async fn chat_command(
+    video: PathBuf,
+    index: PathBuf,
+    config: Config,
+) -> Result<(), Box<dyn std::error::Error>> {
     println!("💬 Starting interactive chat mode...");
     println!("   Type 'quit' or 'exit' to end the session");
     println!();
 
-    let mut retriever = MemvidRetriever::new(&video, &index).await?;
+    let top_k = config.search.max_results;
+    let mut retriever = MemvidRetriever::new_with_config(&video, &index, Some(config)).await?;
 
     loop {
         print!("❓ Query: ");
@@ -260,7 +328,7 @@ async fn chat_command(video: PathBuf, index: PathBuf) -> Result<(), Box<dyn std:
             break;
         }
 
-        let results = retriever.search(input, 3).await?;
+        let results = retriever.search(input, top_k).await?;
 
         if results.is_empty() {
             println!("❌ No results found for: \"{}\"", input);
@@ -280,6 +348,7 @@ async fn append_command(
     video: PathBuf,
     index: PathBuf,
     inputs: Vec<PathBuf>,
+    config: Config,
 ) -> Result<(), Box<dyn std::error::Error>> {
     println!("🎬 Starting incremental update...");
 
@@ -293,7 +362,7 @@ async fn append_command(
         return Ok(());
     }
 
-    let mut encoder = MemvidEncoder::new(None).await?;
+    let mut encoder = MemvidEncoder::new(Some(config)).await?;
     let mut total_added_chunks = 0;
     let mut total_processing_time = 0.0;
 
@@ -353,6 +422,7 @@ async fn append_conversation_command(
     video: PathBuf,
     index: PathBuf,
     conversation_file: PathBuf,
+    config: Config,
 ) -> Result<(), Box<dyn std::error::Error>> {
     println!("🎬 Starting conversation history append...");
 
@@ -374,7 +444,7 @@ async fn append_conversation_command(
         return Ok(());
     }
 
-    let mut encoder = MemvidEncoder::new(None).await?;
+    let mut encoder = MemvidEncoder::new(Some(config)).await?;
 
     println!("📄 Processing conversation history file...");
 
@@ -441,9 +511,183 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_resolve_paths_bare_name() {
+        let (video, index) = resolve_paths(Path::new("notes"));
+        assert_eq!(video, PathBuf::from("notes.mp4"));
+        assert_eq!(index, PathBuf::from("notes_index.db"));
+    }
+
+    #[test]
+    fn test_resolve_paths_with_mp4_extension() {
+        let (video, index) = resolve_paths(Path::new("notes.mp4"));
+        assert_eq!(video, PathBuf::from("notes.mp4"));
+        assert_eq!(index, PathBuf::from("notes_index.db"));
+    }
+
+    #[test]
+    fn test_resolve_paths_absolute() {
+        let (video, index) =
+            resolve_paths(Path::new("/Users/me/Library/Caches/prolog-router/apple_notes"));
+        assert_eq!(
+            video,
+            PathBuf::from("/Users/me/Library/Caches/prolog-router/apple_notes.mp4")
+        );
+        assert_eq!(
+            index,
+            PathBuf::from("/Users/me/Library/Caches/prolog-router/apple_notes_index.db")
+        );
+    }
+
+    #[test]
+    fn test_resolve_paths_absolute_with_extension() {
+        let (video, index) =
+            resolve_paths(Path::new("/Users/me/Library/Caches/prolog-router/apple_notes.mp4"));
+        assert_eq!(
+            video,
+            PathBuf::from("/Users/me/Library/Caches/prolog-router/apple_notes.mp4")
+        );
+        assert_eq!(
+            index,
+            PathBuf::from("/Users/me/Library/Caches/prolog-router/apple_notes_index.db")
+        );
+    }
+
+    #[test]
     fn test_cli_parsing() {
-        // Test that CLI parsing works
         let cli = Cli::try_parse_from(&["memvid-rs", "encode", "test.txt"]);
         assert!(cli.is_ok());
+    }
+
+    #[test]
+    fn test_cli_search_positional() {
+        let cli =
+            Cli::try_parse_from(&["memvid-rs", "search", "royal subjects", "apple_notes.mp4"]);
+        assert!(cli.is_ok());
+        if let Commands::Search { query, file, .. } = cli.unwrap().command {
+            assert_eq!(query, "royal subjects");
+            assert_eq!(file, PathBuf::from("apple_notes.mp4"));
+        } else {
+            panic!("Expected Search command");
+        }
+    }
+
+    #[test]
+    fn test_cli_search_bare_name() {
+        let cli = Cli::try_parse_from(&["memvid-rs", "search", "test query", "notes"]);
+        assert!(cli.is_ok());
+        if let Commands::Search { query, file, .. } = cli.unwrap().command {
+            assert_eq!(query, "test query");
+            assert_eq!(file, PathBuf::from("notes"));
+        } else {
+            panic!("Expected Search command");
+        }
+    }
+
+    #[test]
+    fn test_cli_chat_positional() {
+        let cli = Cli::try_parse_from(&["memvid-rs", "chat", "notes.mp4"]);
+        assert!(cli.is_ok());
+        if let Commands::Chat { file } = cli.unwrap().command {
+            assert_eq!(file, PathBuf::from("notes.mp4"));
+        } else {
+            panic!("Expected Chat command");
+        }
+    }
+
+    #[test]
+    fn test_cli_append_positional() {
+        let cli = Cli::try_parse_from(&["memvid-rs", "append", "notes", "new_doc.txt"]);
+        assert!(cli.is_ok());
+        if let Commands::Append { file, inputs } = cli.unwrap().command {
+            assert_eq!(file, PathBuf::from("notes"));
+            assert_eq!(inputs, vec![PathBuf::from("new_doc.txt")]);
+        } else {
+            panic!("Expected Append command");
+        }
+    }
+
+    #[test]
+    fn test_cli_global_config_flag() {
+        let cli = Cli::try_parse_from(&[
+            "memvid-rs",
+            "--config",
+            "test.toml",
+            "search",
+            "test query",
+            "notes.mp4",
+        ]);
+        assert!(cli.is_ok());
+        let cli = cli.unwrap();
+        assert_eq!(cli.config, Some(PathBuf::from("test.toml")));
+    }
+
+    #[test]
+    fn test_cli_embedding_flags() {
+        let cli = Cli::try_parse_from(&[
+            "memvid-rs",
+            "--embedding-api-url",
+            "http://localhost:8000/v1/embeddings",
+            "--embedding-api-model",
+            "e5-mistral",
+            "--query-prefix",
+            "Instruct: Retrieve relevant passages\nQuery: ",
+            "--document-prefix",
+            "passage: ",
+            "search",
+            "test query",
+            "notes.mp4",
+        ]);
+        assert!(cli.is_ok());
+        let cli = cli.unwrap();
+        assert_eq!(
+            cli.embedding_api_url,
+            Some("http://localhost:8000/v1/embeddings".to_string())
+        );
+        assert_eq!(
+            cli.embedding_api_model,
+            Some("e5-mistral".to_string())
+        );
+        assert_eq!(
+            cli.query_prefix,
+            Some("Instruct: Retrieve relevant passages\nQuery: ".to_string())
+        );
+        assert_eq!(cli.document_prefix, Some("passage: ".to_string()));
+    }
+
+    #[test]
+    fn test_build_config_defaults() {
+        let cli = Cli::try_parse_from(&["memvid-rs", "encode", "test.txt"]).unwrap();
+        let config = build_config(&cli).unwrap();
+        assert_eq!(
+            config.ml.model_name,
+            std::env::var("MEMVID_MODEL_NAME")
+                .unwrap_or_else(|_| "sentence-transformers/all-MiniLM-L6-v2".to_string())
+        );
+        assert!(
+            config.ml.embedding_api_url.is_none() || std::env::var("EMBEDDING_API_URL").is_ok()
+        );
+    }
+
+    #[test]
+    fn test_build_config_cli_overrides() {
+        let cli = Cli::try_parse_from(&[
+            "memvid-rs",
+            "--embedding-api-url",
+            "http://test:8000/v1/embeddings",
+            "--query-prefix",
+            "query: ",
+            "encode",
+            "test.txt",
+        ])
+        .unwrap();
+        let config = build_config(&cli).unwrap();
+        assert_eq!(
+            config.ml.embedding_api_url,
+            Some("http://test:8000/v1/embeddings".to_string())
+        );
+        assert_eq!(
+            config.ml.embedding_query_prefix,
+            Some("query: ".to_string())
+        );
     }
 }

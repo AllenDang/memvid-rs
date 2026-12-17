@@ -7,7 +7,9 @@ use image::DynamicImage;
 use std::path::Path;
 
 /// Video decoder with static FFmpeg support for frame extraction
-pub struct VideoDecoder {}
+pub struct VideoDecoder {
+    _private: (), // Force construction through new()
+}
 
 impl VideoDecoder {
     /// Create a new video decoder
@@ -16,7 +18,25 @@ impl VideoDecoder {
         ffmpeg_next::init()
             .map_err(|e| MemvidError::Video(format!("FFmpeg init failed: {}", e)))?;
 
-        Ok(Self {})
+        Ok(Self { _private: () })
+    }
+
+    /// Create a codec-agnostic video decoder context from stream parameters.
+    /// FFmpeg auto-detects the codec (ProRes, HEVC, etc.) and activates
+    /// hardware acceleration (VideoToolbox on macOS) automatically when available.
+    fn create_decoder(
+        &self,
+        stream_parameters: ffmpeg_next::codec::Parameters,
+    ) -> Result<ffmpeg_next::decoder::Video> {
+        let ctx = ffmpeg_next::codec::context::Context::from_parameters(stream_parameters)
+            .map_err(|e| {
+                MemvidError::Video(format!("Failed to create decoder context: {}", e))
+            })?;
+        let decoder = ctx.decoder().video().map_err(|e| {
+            MemvidError::Video(format!("Failed to create video decoder: {}", e))
+        })?;
+        log::info!("Using {} decoder", decoder.codec().map_or("unknown".to_string(), |c| c.name().to_string()));
+        Ok(decoder)
     }
 
     /// Extract all frames from video file
@@ -47,17 +67,8 @@ impl VideoDecoder {
             .stream(video_stream_index)
             .ok_or_else(|| MemvidError::Video("Failed to get video stream".to_string()))?;
 
-        // Create decoder context
-        let context_decoder =
-            ffmpeg_next::codec::context::Context::from_parameters(video_stream.parameters())
-                .map_err(|e| {
-                    MemvidError::Video(format!("Failed to create decoder context: {}", e))
-                })?;
-
-        let mut decoder = context_decoder
-            .decoder()
-            .video()
-            .map_err(|e| MemvidError::Video(format!("Failed to create video decoder: {}", e)))?;
+        // Create decoder context (hardware-accelerated when available)
+        let mut decoder = self.create_decoder(video_stream.parameters())?;
 
         // Get frame dimensions
         let width = decoder.width();
@@ -167,16 +178,8 @@ impl VideoDecoder {
                 })?;
         }
 
-        // Create decoder context
-        let context_decoder = ffmpeg_next::codec::context::Context::from_parameters(
-            stream_parameters,
-        )
-        .map_err(|e| MemvidError::Video(format!("Failed to create decoder context: {}", e)))?;
-
-        let mut decoder = context_decoder
-            .decoder()
-            .video()
-            .map_err(|e| MemvidError::Video(format!("Failed to create video decoder: {}", e)))?;
+        // Create decoder context (hardware-accelerated when available)
+        let mut decoder = self.create_decoder(stream_parameters)?;
 
         // Get frame dimensions
         let width = decoder.width();
@@ -194,9 +197,10 @@ impl VideoDecoder {
         )
         .map_err(|e| MemvidError::Video(format!("Failed to create scaler: {}", e)))?;
 
-        let mut current_frame = 0u32;
-
-        // Process packets until we find our target frame
+        // Process packets until we find our target frame using PTS-based matching.
+        // After seeking, the decoder resumes from the nearest keyframe — a counter
+        // reset to 0 would never match the absolute frame number past the seek point.
+        // PTS comparison handles this correctly for both seeked and non-seeked cases.
         for (stream, packet) in input_ctx.packets() {
             if stream.index() == video_stream_index {
                 decoder
@@ -205,8 +209,11 @@ impl VideoDecoder {
 
                 let mut decoded_frame = ffmpeg_next::frame::Video::empty();
                 while decoder.receive_frame(&mut decoded_frame).is_ok() {
-                    if current_frame == frame_number {
-                        // Found our target frame, convert and return it
+                    let pts = decoded_frame.pts().unwrap_or(0);
+
+                    // For frame 0 (no seek), take the first decoded frame.
+                    // For other frames, match by PTS >= target timestamp.
+                    if frame_number == 0 || pts >= target_timestamp {
                         let mut rgb_frame = ffmpeg_next::frame::Video::new(
                             ffmpeg_next::format::Pixel::RGB24,
                             width,
@@ -219,19 +226,13 @@ impl VideoDecoder {
 
                         let image = self.frame_to_image(&rgb_frame)?;
 
-                        log::debug!("Successfully extracted frame {} from video", frame_number);
+                        log::debug!(
+                            "Successfully extracted frame {} (pts={}) from video",
+                            frame_number,
+                            pts
+                        );
                         return Ok(image);
                     }
-                    current_frame += 1;
-
-                    // Stop processing if we've gone past our target
-                    if current_frame > frame_number {
-                        break;
-                    }
-                }
-
-                if current_frame > frame_number {
-                    break;
                 }
             }
         }
@@ -308,6 +309,9 @@ impl VideoDecoder {
             0
         };
 
+        let codec_name = decoder.codec()
+            .map_or("unknown".to_string(), |c| c.name().to_string());
+
         Ok(VideoInfo {
             width: decoder.width(),
             height: decoder.height(),
@@ -315,7 +319,7 @@ impl VideoDecoder {
             duration_seconds,
             frame_count,
             format: format!("{:?}", decoder.format()),
-            codec: "H.264".to_string(), // Default for memvid videos
+            codec: codec_name,
         })
     }
 
@@ -455,16 +459,8 @@ impl VideoDecoder {
                 })?;
         }
 
-        // Create decoder context
-        let context_decoder = ffmpeg_next::codec::context::Context::from_parameters(
-            stream_parameters,
-        )
-        .map_err(|e| MemvidError::Video(format!("Failed to create decoder context: {}", e)))?;
-
-        let mut decoder = context_decoder
-            .decoder()
-            .video()
-            .map_err(|e| MemvidError::Video(format!("Failed to create video decoder: {}", e)))?;
+        // Create decoder context (hardware-accelerated when available)
+        let mut decoder = self.create_decoder(stream_parameters)?;
 
         // Get frame dimensions
         let width = decoder.width();
@@ -482,10 +478,11 @@ impl VideoDecoder {
         )
         .map_err(|e| MemvidError::Video(format!("Failed to create scaler: {}", e)))?;
 
-        let mut current_frame = 0u32;
+        let expected_count = (end_frame - start_frame + 1) as usize;
         let mut extracted_frames = Vec::new();
 
-        // Process packets and collect frames in the range
+        // Process packets and collect frames in the range using PTS-based matching.
+        // After seeking, counter-based matching fails (same bug as extract_frame).
         for (stream, packet) in input_ctx.packets() {
             if stream.index() == video_stream_index {
                 decoder
@@ -494,26 +491,29 @@ impl VideoDecoder {
 
                 let mut decoded_frame = ffmpeg_next::frame::Video::empty();
                 while decoder.receive_frame(&mut decoded_frame).is_ok() {
-                    if current_frame >= start_frame && current_frame <= end_frame {
-                        // Frame is in our target range, convert and store it
-                        let mut rgb_frame = ffmpeg_next::frame::Video::new(
-                            ffmpeg_next::format::Pixel::RGB24,
-                            width,
-                            height,
-                        );
+                    let pts = decoded_frame.pts().unwrap_or(0);
 
-                        scaler.run(&decoded_frame, &mut rgb_frame).map_err(|e| {
-                            MemvidError::Video(format!("Failed to scale frame: {}", e))
-                        })?;
-
-                        let image = self.frame_to_image(&rgb_frame)?;
-                        extracted_frames.push(image);
+                    // Skip frames before our target range (seek may land earlier)
+                    if start_frame > 0 && pts < start_timestamp {
+                        continue;
                     }
 
-                    current_frame += 1;
+                    // Frame is in our target range, convert and store it
+                    let mut rgb_frame = ffmpeg_next::frame::Video::new(
+                        ffmpeg_next::format::Pixel::RGB24,
+                        width,
+                        height,
+                    );
 
-                    // Stop processing if we've gone past our target range
-                    if current_frame > end_frame {
+                    scaler.run(&decoded_frame, &mut rgb_frame).map_err(|e| {
+                        MemvidError::Video(format!("Failed to scale frame: {}", e))
+                    })?;
+
+                    let image = self.frame_to_image(&rgb_frame)?;
+                    extracted_frames.push(image);
+
+                    // Stop once we've collected all frames in the range
+                    if extracted_frames.len() >= expected_count {
                         log::debug!(
                             "Successfully extracted {} frames ({}-{})",
                             extracted_frames.len(),
@@ -522,11 +522,6 @@ impl VideoDecoder {
                         );
                         return Ok(extracted_frames);
                     }
-                }
-
-                // If we've collected all frames in range, stop processing
-                if current_frame > end_frame {
-                    break;
                 }
             }
         }
@@ -567,7 +562,7 @@ impl VideoDecoder {
 
 impl Default for VideoDecoder {
     fn default() -> Self {
-        Self::new().unwrap_or(Self {})
+        Self::new().unwrap_or(Self { _private: () })
     }
 }
 

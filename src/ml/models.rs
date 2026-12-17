@@ -80,18 +80,70 @@ impl ModelManager {
         Ok(manager)
     }
 
+    /// Resolve hf-hub cache snapshot directory for a model.
+    /// hf-hub stores models at ~/.cache/huggingface/hub/models--<org>--<name>/snapshots/<hash>/
+    fn resolve_hf_hub_cache(hub_id: &str) -> Option<PathBuf> {
+        let hf_home = std::env::var("HF_HOME")
+            .unwrap_or_else(|_| {
+                let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+                format!("{}/.cache/huggingface", home)
+            });
+        let safe_name = hub_id.replace('/', "--");
+        let model_dir = PathBuf::from(hf_home).join("hub").join(format!("models--{}", safe_name));
+        let snapshots_dir = model_dir.join("snapshots");
+        // Return the first (usually only) snapshot directory
+        if let Ok(entries) = std::fs::read_dir(&snapshots_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    // Verify it has at least config.json
+                    if path.join("config.json").exists() {
+                        log::debug!("Found hf-hub cached model at {:?}", path);
+                        return Some(path);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Register default models
     fn register_default_models(&mut self) -> Result<()> {
-        // Register all-MiniLM-L6-v2 model
+        // Pre-check if models already exist on disk to avoid unnecessary hf_hub API calls.
+        // Check: (1) memvid-rs cache, (2) hf-hub cache (from psyxe-mcp warmup or other tools)
+        let mini_lm_full_dir = self
+            .cache_dir
+            .join("sentence-transformers/all-MiniLM-L6-v2");
+        let mini_lm_short_dir = self.cache_dir.join("all-MiniLM-L6-v2");
+        let (mini_lm_cached, mini_lm_dir) =
+            if Self::validate_model_files_static(&mini_lm_full_dir).unwrap_or(false) {
+                (true, Some(mini_lm_full_dir))
+            } else if Self::validate_model_files_static(&mini_lm_short_dir).unwrap_or(false) {
+                (true, Some(mini_lm_short_dir))
+            } else if let Some(hf_dir) = Self::resolve_hf_hub_cache("sentence-transformers/all-MiniLM-L6-v2") {
+                // Found in hf-hub cache (downloaded by warmup or another tool)
+                log::info!("Using hf-hub cached model at {:?}", hf_dir);
+                (true, Some(hf_dir))
+            } else {
+                (false, None)
+            };
+
+        if mini_lm_cached {
+            log::debug!(
+                "all-MiniLM-L6-v2 pre-cached at {:?}",
+                mini_lm_dir.as_ref().unwrap()
+            );
+        }
+
         let mini_lm = ModelInfo {
             name: "all-MiniLM-L6-v2".to_string(),
             model_type: ModelType::SentenceTransformer,
-            local_path: None,
+            local_path: mini_lm_dir,
             hub_id: Some("sentence-transformers/all-MiniLM-L6-v2".to_string()),
             config: ModelConfig {
                 dimension: 384,
                 max_length: 384,
-                cached: false,
+                cached: mini_lm_cached,
                 params: HashMap::new(),
             },
         };
@@ -104,16 +156,51 @@ impl ModelManager {
             mini_lm,
         );
 
+        // Register BGE-small-en-v1.5 (retrieval-optimized, same 384 dims)
+        let bge_small_full_dir = self.cache_dir.join("BAAI/bge-small-en-v1.5");
+        let bge_small_short_dir = self.cache_dir.join("bge-small-en-v1.5");
+        let (bge_small_cached, bge_small_dir) =
+            if Self::validate_model_files_static(&bge_small_full_dir).unwrap_or(false) {
+                (true, Some(bge_small_full_dir))
+            } else if Self::validate_model_files_static(&bge_small_short_dir).unwrap_or(false) {
+                (true, Some(bge_small_short_dir))
+            } else if let Some(hf_dir) = Self::resolve_hf_hub_cache("BAAI/bge-small-en-v1.5") {
+                (true, Some(hf_dir))
+            } else {
+                (false, None)
+            };
+
+        let bge_small = ModelInfo {
+            name: "bge-small-en-v1.5".to_string(),
+            model_type: ModelType::SentenceTransformer,
+            local_path: bge_small_dir,
+            hub_id: Some("BAAI/bge-small-en-v1.5".to_string()),
+            config: ModelConfig {
+                dimension: 384,
+                max_length: 512,
+                cached: bge_small_cached,
+                params: HashMap::new(),
+            },
+        };
+
+        self.models
+            .insert("bge-small-en-v1.5".to_string(), bge_small.clone());
+        self.models
+            .insert("BAAI/bge-small-en-v1.5".to_string(), bge_small);
+
         // Register other common models
+        let bert_dir = self.cache_dir.join("bert-base-uncased");
+        let bert_cached = Self::validate_model_files_static(&bert_dir).unwrap_or(false);
+
         let bert_base = ModelInfo {
             name: "bert-base-uncased".to_string(),
             model_type: ModelType::Bert,
-            local_path: None,
+            local_path: if bert_cached { Some(bert_dir) } else { None },
             hub_id: Some("bert-base-uncased".to_string()),
             config: ModelConfig {
                 dimension: 768,
                 max_length: 512,
-                cached: false,
+                cached: bert_cached,
                 params: HashMap::new(),
             },
         };
@@ -159,6 +246,16 @@ impl ModelManager {
             if local_path.exists() && Self::validate_model_files_static(local_path)? {
                 log::info!("Model '{}' already cached at {:?}", name, local_path);
                 return Ok(local_path.clone());
+            }
+        }
+
+        // Check hf-hub cache before downloading (model may have been cached by warmup)
+        if let Some(hub_id) = &model.hub_id {
+            if let Some(hf_dir) = Self::resolve_hf_hub_cache(hub_id) {
+                log::info!("Model '{}' found in hf-hub cache at {:?}", name, hf_dir);
+                model.local_path = Some(hf_dir.clone());
+                model.config.cached = true;
+                return Ok(hf_dir);
             }
         }
 
@@ -221,12 +318,6 @@ impl ModelManager {
 
     /// Download a single file from HuggingFace Hub (static method to avoid borrowing issues)
     fn download_file_static(repo_id: &str, filename: &str, target_dir: &Path) -> Result<()> {
-        use hf_hub::api::sync::Api;
-
-        let api = Api::new()
-            .map_err(|e| MemvidError::MachineLearning(format!("Failed to create HF API: {}", e)))?;
-
-        let repo = api.model(repo_id.to_string());
         let target_path = target_dir.join(filename);
 
         // Skip if file already exists and is valid
@@ -234,20 +325,59 @@ impl ModelManager {
             return Ok(());
         }
 
-        match repo.get(filename) {
-            Ok(downloaded_path) => {
-                // Copy from downloaded path to target path
-                std::fs::copy(&downloaded_path, &target_path).map_err(|e| {
-                    MemvidError::MachineLearning(format!("Failed to copy file: {}", e))
-                })?;
-                log::debug!("Downloaded and copied {} to {:?}", filename, target_path);
-                Ok(())
+        // Try hf-hub API first
+        match Self::download_via_hf_hub(repo_id, filename, &target_path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                log::debug!("hf-hub download failed for {}: {}, trying direct HTTP", filename, e);
             }
-            Err(e) => Err(MemvidError::MachineLearning(format!(
-                "Failed to download {}: {}",
-                filename, e
-            ))),
         }
+
+        // Fallback: direct HTTP download from HuggingFace via curl
+        let url = format!("https://huggingface.co/{}/resolve/main/{}", repo_id, filename);
+        log::info!("Downloading {} via curl", url);
+        let output = std::process::Command::new("curl")
+            .args(["-sL", "-o", &target_path.to_string_lossy(), &url])
+            .output()
+            .map_err(|e| MemvidError::MachineLearning(format!("Failed to run curl: {}", e)))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(MemvidError::MachineLearning(format!(
+                "curl failed for {}: {}",
+                filename, stderr
+            )));
+        }
+
+        // Verify file was actually written
+        if !target_path.exists() || target_path.metadata().map(|m| m.len()).unwrap_or(0) == 0 {
+            return Err(MemvidError::MachineLearning(format!(
+                "Downloaded file is empty: {}",
+                filename
+            )));
+        }
+
+        log::info!("Downloaded {} to {:?}", filename, target_path);
+        Ok(())
+    }
+
+    /// Try downloading via hf-hub crate API
+    fn download_via_hf_hub(repo_id: &str, filename: &str, target_path: &Path) -> Result<()> {
+        use hf_hub::api::sync::Api;
+
+        let api = Api::new()
+            .map_err(|e| MemvidError::MachineLearning(format!("Failed to create HF API: {}", e)))?;
+
+        let repo = api.model(repo_id.to_string());
+        let downloaded_path = repo.get(filename).map_err(|e| {
+            MemvidError::MachineLearning(format!("hf-hub get failed: {}", e))
+        })?;
+
+        std::fs::copy(&downloaded_path, target_path).map_err(|e| {
+            MemvidError::MachineLearning(format!("Failed to copy file: {}", e))
+        })?;
+
+        Ok(())
     }
 
     /// Validate that essential model files exist (static method)
@@ -317,7 +447,12 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let mut manager = ModelManager::new(Some(temp_dir.path().to_path_buf())).unwrap();
 
-        assert!(!manager.is_cached("all-MiniLM-L6-v2"));
+        // A fresh manager only reports the model as cached when it finds an
+        // existing HuggingFace download on this machine.
+        assert_eq!(
+            manager.is_cached("all-MiniLM-L6-v2"),
+            ModelManager::resolve_hf_hub_cache("sentence-transformers/all-MiniLM-L6-v2").is_some()
+        );
 
         let model_path = manager.download_model("all-MiniLM-L6-v2").await.unwrap();
         assert!(model_path.exists());

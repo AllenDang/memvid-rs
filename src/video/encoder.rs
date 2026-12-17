@@ -1,7 +1,7 @@
 //! Video encoding functionality for memvid-rs
 //!
-//! This module provides video encoding using static FFmpeg with H.265 codec
-//! optimized for QR code preservation using exact Python parameters.
+//! This module provides video encoding using static FFmpeg with ProRes codec
+//! optimized for QR code preservation — intra-frame only, no deblocking artifacts.
 
 use crate::config::VideoConfig;
 use crate::error::{MemvidError, Result};
@@ -53,13 +53,22 @@ impl VideoEncoder {
         ffmpeg_next::init()
             .map_err(|e| MemvidError::Video(format!("FFmpeg init failed: {}", e)))?;
 
-        // Create output format context
-        let mut output_ctx = ffmpeg_next::format::output(&output_path)
+        // Create output format context — force MOV muxer for ProRes compatibility
+        // (the mp4 muxer doesn't support ProRes; MOV does and is file-extension-agnostic)
+        let mut output_ctx = ffmpeg_next::format::output_as(&output_path, "mov")
             .map_err(|e| MemvidError::Video(format!("Failed to create output context: {}", e)))?;
 
-        // Find H.265 encoder (HEVC)
-        let codec = ffmpeg_next::encoder::find(ffmpeg_next::codec::Id::HEVC)
-            .ok_or_else(|| MemvidError::Video("H.265 (HEVC) encoder not found".to_string()))?;
+        // Find ProRes encoder, trying hardware encoder first on macOS
+        let codec = if self.config.hardware_acceleration {
+            ffmpeg_next::encoder::find_by_name("prores_videotoolbox")
+                .or_else(|| ffmpeg_next::encoder::find_by_name("prores_ks"))
+        } else {
+            ffmpeg_next::encoder::find_by_name("prores_ks")
+        }
+        .ok_or_else(|| MemvidError::Video("ProRes encoder not found".to_string()))?;
+
+        let using_videotoolbox = codec.name() == "prores_videotoolbox";
+        log::info!("Using {} encoder for video", codec.name());
 
         // Create video stream
         let mut stream = output_ctx
@@ -74,18 +83,36 @@ impl VideoEncoder {
             .map_err(|e| MemvidError::Video(format!("Failed to create video encoder: {}", e)))?;
 
         // Set encoder parameters - use config dimensions, not QR size
+        // ProRes VideoToolbox accepts NV12; software prores_ks uses YUV422P10LE
+        let pixel_format = if using_videotoolbox {
+            ffmpeg_next::format::Pixel::NV12
+        } else {
+            ffmpeg_next::format::Pixel::YUV422P10LE
+        };
+
         encoder.set_width(self.config.frame_width);
         encoder.set_height(self.config.frame_height);
-        encoder.set_format(ffmpeg_next::format::Pixel::YUV420P);
+        encoder.set_format(pixel_format);
         encoder.set_time_base(ffmpeg_next::Rational::new(1, self.config.fps as i32));
         encoder.set_frame_rate(Some(ffmpeg_next::Rational::new(self.config.fps as i32, 1)));
 
-        // Set codec parameters optimized for QR codes (matching Python H.265 implementation exactly)
+        // Force all-keyframe encoding — QR frames have no inter-frame redundancy
+        // and this enables frame-accurate seeking without GOP complications
+        encoder.set_gop(1);
+
+        // Set codec parameters based on encoder type
         let mut dictionary = ffmpeg_next::Dictionary::new();
 
-        // Use parameters from config.quality_params (matches Python H265_PARAMETERS)
-        for (key, value) in &self.config.quality_params {
-            dictionary.set(key, value);
+        if using_videotoolbox {
+            // ProRes VideoToolbox — profile selection via dictionary
+            encoder.set_color_range(ffmpeg_next::color::Range::MPEG); // suppress "Color range not set for nv12" warning
+            let profile_str = self.config.prores_profile_value().to_string();
+            dictionary.set("profile", &profile_str);
+            dictionary.set("allow_sw", "0"); // hardware only
+        } else {
+            // Software prores_ks — profile selection via dictionary
+            let profile_str = self.config.prores_profile_value().to_string();
+            dictionary.set("profile", &profile_str);
         }
 
         // Open encoder
@@ -102,7 +129,7 @@ impl VideoEncoder {
             .map_err(|e| MemvidError::Video(format!("Failed to write header: {}", e)))?;
 
         // Encode frames with upscaling
-        self.encode_image_frames(frames, &mut encoder, &mut output_ctx, stream_index)
+        self.encode_image_frames(frames, &mut encoder, &mut output_ctx, stream_index, pixel_format)
             .await?;
 
         // Write trailer
@@ -118,15 +145,20 @@ impl VideoEncoder {
         Ok(())
     }
 
-    /// Encode individual image frames with upscaling for QR preservation
+    /// Encode individual image frames with upscaling for QR preservation.
+    /// Image upscale + RGB conversion runs in parallel batches via rayon;
+    /// FFmpeg encoding (send_frame) stays serial on the main thread.
     async fn encode_image_frames(
         &self,
         frames: &[DynamicImage],
         encoder: &mut ffmpeg_next::encoder::Video,
         output_ctx: &mut ffmpeg_next::format::context::Output,
         stream_index: usize,
+        pixel_format: ffmpeg_next::format::Pixel,
     ) -> Result<()> {
-        // Use config dimensions for all frames
+        use image::RgbImage;
+        use rayon::prelude::*;
+
         let target_width = self.config.frame_width;
         let target_height = self.config.frame_height;
 
@@ -136,65 +168,83 @@ impl VideoEncoder {
             target_height
         );
 
-        for (i, image) in frames.iter().enumerate() {
-            // Always upscale QR codes to target resolution for better compression resistance
-            let upscaled_image = image.resize_exact(
-                target_width,
-                target_height,
-                image::imageops::FilterType::Nearest, // Use nearest neighbor for crisp QR codes
-            );
+        // Create scaler once (reused across frames — much cheaper than per-frame)
+        // Output format matches encoder: NV12 for VideoToolbox, YUV420P for software
+        let mut scaler = ffmpeg_next::software::scaling::Context::get(
+            ffmpeg_next::format::Pixel::RGB24,
+            target_width,
+            target_height,
+            pixel_format,
+            target_width,
+            target_height,
+            ffmpeg_next::software::scaling::Flags::BILINEAR,
+        )
+        .map_err(|e| MemvidError::Video(format!("Failed to create scaler: {}", e)))?;
 
-            // Convert image to RGB format
-            let rgb_image = upscaled_image.to_rgb8();
-            let rgb_data = rgb_image.as_raw();
+        const BATCH_SIZE: usize = 64;
 
-            // Create video frame
-            let mut frame = ffmpeg_next::frame::Video::new(
-                ffmpeg_next::format::Pixel::RGB24,
-                target_width,
-                target_height,
-            );
+        for (batch_start, batch) in frames.chunks(BATCH_SIZE).enumerate().map(|(i, c)| (i * BATCH_SIZE, c)) {
+            // Parallel: upscale + RGB conversion (pure image crate, no FFmpeg types)
+            let prepared_rgb: Vec<RgbImage> = batch
+                .par_iter()
+                .map(|img| {
+                    img.resize_exact(
+                        target_width,
+                        target_height,
+                        image::imageops::FilterType::Nearest,
+                    )
+                    .to_rgb8()
+                })
+                .collect();
 
-            // Copy RGB data to frame
-            frame.data_mut(0)[..rgb_data.len()].copy_from_slice(rgb_data);
-            frame.set_pts(Some((i as f64 / self.config.fps * 1000.0) as i64));
+            // Serial: FFmpeg encoding (not Send/Sync safe)
+            for (local_idx, rgb_image) in prepared_rgb.iter().enumerate() {
+                let global_idx = batch_start + local_idx;
+                let rgb_data = rgb_image.as_raw();
 
-            // Convert RGB to YUV420P for encoding
-            let mut yuv_frame = ffmpeg_next::frame::Video::new(
-                ffmpeg_next::format::Pixel::YUV420P,
-                target_width,
-                target_height,
-            );
+                // Create RGB video frame — copy row-by-row to respect frame stride
+                // (FFmpeg pads rows to alignment boundaries; stride may exceed width*3)
+                let mut frame = ffmpeg_next::frame::Video::new(
+                    ffmpeg_next::format::Pixel::RGB24,
+                    target_width,
+                    target_height,
+                );
+                let stride = frame.stride(0);
+                let row_bytes = (target_width * 3) as usize;
+                for y in 0..target_height as usize {
+                    let src_offset = y * row_bytes;
+                    let dst_offset = y * stride;
+                    frame.data_mut(0)[dst_offset..dst_offset + row_bytes]
+                        .copy_from_slice(&rgb_data[src_offset..src_offset + row_bytes]);
+                }
+                frame.set_pts(Some((global_idx as f64 / self.config.fps * 1000.0) as i64));
 
-            // Set up software scaler for RGB to YUV conversion
-            let mut scaler = ffmpeg_next::software::scaling::Context::get(
-                ffmpeg_next::format::Pixel::RGB24,
-                target_width,
-                target_height,
-                ffmpeg_next::format::Pixel::YUV420P,
-                target_width,
-                target_height,
-                ffmpeg_next::software::scaling::Flags::BILINEAR,
-            )
-            .map_err(|e| MemvidError::Video(format!("Failed to create scaler: {}", e)))?;
+                // Convert RGB to encoder pixel format (NV12 for VideoToolbox, YUV420P for software)
+                let mut yuv_frame = ffmpeg_next::frame::Video::new(
+                    pixel_format,
+                    target_width,
+                    target_height,
+                );
 
-            scaler
-                .run(&frame, &mut yuv_frame)
-                .map_err(|e| MemvidError::Video(format!("Failed to scale frame: {}", e)))?;
+                scaler
+                    .run(&frame, &mut yuv_frame)
+                    .map_err(|e| MemvidError::Video(format!("Failed to scale frame: {}", e)))?;
 
-            yuv_frame.set_pts(frame.pts());
+                yuv_frame.set_pts(frame.pts());
 
-            // Send frame to encoder
-            encoder
-                .send_frame(&yuv_frame)
-                .map_err(|e| MemvidError::Video(format!("Failed to send frame: {}", e)))?;
+                // Send frame to encoder
+                encoder
+                    .send_frame(&yuv_frame)
+                    .map_err(|e| MemvidError::Video(format!("Failed to send frame: {}", e)))?;
 
-            // Receive and write packets
-            self.receive_and_write_packets(encoder, output_ctx, stream_index)
-                .await?;
+                // Receive and write packets
+                self.receive_and_write_packets(encoder, output_ctx, stream_index)
+                    .await?;
+            }
 
-            if (i + 1) % 10 == 0 {
-                log::info!("Encoded {}/{} frames", i + 1, frames.len());
+            let encoded_so_far = batch_start + batch.len();
+            if encoded_so_far % 10 == 0 || encoded_so_far == frames.len() {
+                log::info!("Encoded {}/{} frames", encoded_so_far, frames.len());
             }
         }
 
@@ -241,7 +291,7 @@ impl VideoEncoder {
 
     /// Get supported output formats
     pub fn supported_formats() -> Vec<String> {
-        // Common video formats supported by H.264
+        // Common video formats supported by ProRes
         vec![
             "mp4".to_string(),
             "mkv".to_string(),
@@ -260,20 +310,20 @@ mod tests {
     #[tokio::test]
     async fn test_encoder_creation() {
         let encoder = VideoEncoder::default();
-        assert_eq!(encoder.config.fps, 30.0); // Updated default FPS
-        assert_eq!(encoder.config.frame_width, 256); // QR upscaling target
-        assert_eq!(encoder.config.frame_height, 256); // QR upscaling target
+        assert_eq!(encoder.config.fps, 30.0);
+        assert_eq!(encoder.config.frame_width, 370);
+        assert_eq!(encoder.config.frame_height, 370);
     }
 
     #[tokio::test]
     async fn test_video_config() {
         let config = VideoConfig::default();
         assert_eq!(config.fps, 30.0);
-        assert_eq!(config.frame_width, 256);
-        assert_eq!(config.frame_height, 256);
-        assert_eq!(config.codec, "libx265");
-        assert!(config.quality_params.contains_key("crf"));
-        assert!(config.quality_params.contains_key("preset"));
+        assert_eq!(config.frame_width, 370);
+        assert_eq!(config.frame_height, 370);
+        assert_eq!(config.codec, "prores_ks");
+        assert_eq!(config.prores_profile, "proxy");
+        assert!(config.quality_params.contains_key("profile"));
     }
 
     #[tokio::test]

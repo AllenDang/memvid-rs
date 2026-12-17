@@ -4,6 +4,7 @@
 //! using both pdf-extract and lopdf crates for maximum compatibility.
 
 use crate::error::{MemvidError, Result};
+use std::panic;
 use std::path::Path;
 
 /// PDF text extraction processor
@@ -13,12 +14,19 @@ impl PdfProcessor {
     /// Extract text from a PDF file
     pub fn extract_text<P: AsRef<Path>>(path: P) -> Result<String> {
         let path = path.as_ref();
+        let path_buf = path.to_path_buf();
 
-        // Try using pdf-extract first (simpler)
-        match pdf_extract::extract_text(path) {
-            Ok(text) => Ok(text),
-            Err(e) => {
+        // Try using pdf-extract first (simpler), but catch panics from buggy font parsing
+        let pdf_extract_result = panic::catch_unwind(|| pdf_extract::extract_text(&path_buf));
+
+        match pdf_extract_result {
+            Ok(Ok(text)) => Ok(text),
+            Ok(Err(e)) => {
                 log::warn!("pdf-extract failed, trying lopdf: {}", e);
+                Self::extract_with_lopdf(path)
+            }
+            Err(_) => {
+                log::warn!("pdf-extract panicked (likely font parsing issue), trying lopdf");
                 Self::extract_with_lopdf(path)
             }
         }
@@ -191,5 +199,30 @@ mod tests {
     #[test]
     fn test_nonexistent_file() {
         assert!(!PdfProcessor::is_pdf("/nonexistent/file.pdf"));
+    }
+
+    #[test]
+    fn test_catch_unwind_mechanism() {
+        // Verify that std::panic::catch_unwind works as expected
+        // This is the mechanism we use to catch panics from pdf-extract/cff-parser
+
+        let result = std::panic::catch_unwind(|| {
+            panic!("simulated cff-parser panic");
+        });
+
+        assert!(result.is_err(), "catch_unwind should catch the panic");
+    }
+
+    #[test]
+    fn test_extract_text_handles_invalid_pdf() {
+        // Create a file with PDF header but invalid content
+        // This tests the fallback path (though it won't trigger the exact cff-parser panic)
+        let mut temp_file = NamedTempFile::new().unwrap();
+        writeln!(temp_file, "%PDF-1.4").unwrap();
+        writeln!(temp_file, "invalid pdf content").unwrap();
+
+        // Should return an error, not panic
+        let result = PdfProcessor::extract_text(temp_file.path());
+        assert!(result.is_err());
     }
 }
