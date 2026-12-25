@@ -197,7 +197,7 @@ impl MemvidRetriever {
         }
 
         // Check if chunks have stored embeddings for true semantic search
-        let all_chunks = self.database.search_chunks("", top_k * 10)?; // Get a sample of chunks to check
+        let all_chunks = self.database.embedded_chunks()?;
         let chunks_with_embeddings: Vec<_> = all_chunks
             .iter()
             .filter(|chunk| chunk.embedding.is_some())
@@ -224,11 +224,10 @@ impl MemvidRetriever {
         );
 
         // Get all chunks with embeddings for semantic comparison
-        let chunks_with_embeddings = self.database.search_chunks("", top_k * 50)?; // Get more chunks for better coverage
-        let valid_chunks: Vec<_> = chunks_with_embeddings
-            .into_iter()
-            .filter(|chunk| chunk.embedding.is_some())
-            .collect();
+        // Every stored chunk is scored. This used to read only the first
+        // `top_k * 50` chunks by id, so in a long memory the newest chunks
+        // could never be found.
+        let valid_chunks = all_chunks;
 
         if valid_chunks.is_empty() {
             return Ok(vec![]);
@@ -293,7 +292,7 @@ impl MemvidRetriever {
         }
 
         // Check if chunks have stored embeddings for true semantic search
-        let all_chunks = self.database.search_chunks("", top_k * 10)?;
+        let all_chunks = self.database.embedded_chunks()?;
         let chunks_with_embeddings: Vec<_> = all_chunks
             .iter()
             .filter(|chunk| chunk.embedding.is_some())
@@ -306,11 +305,10 @@ impl MemvidRetriever {
         }
 
         // Get all chunks with embeddings for semantic comparison
-        let chunks_with_embeddings = self.database.search_chunks("", top_k * 50)?;
-        let valid_chunks: Vec<_> = chunks_with_embeddings
-            .into_iter()
-            .filter(|chunk| chunk.embedding.is_some())
-            .collect();
+        // Every stored chunk is scored. This used to read only the first
+        // `top_k * 50` chunks by id, so in a long memory the newest chunks
+        // could never be found.
+        let valid_chunks = all_chunks;
 
         if valid_chunks.is_empty() {
             return Ok(vec![]);
@@ -381,7 +379,7 @@ impl MemvidRetriever {
         }
 
         // Check if chunks have stored embeddings for true semantic search
-        let all_chunks = self.database.search_chunks("", top_k * 10)?; // Get a sample to check
+        let all_chunks = self.database.embedded_chunks()?;
         let chunks_with_embeddings: Vec<_> = all_chunks
             .iter()
             .filter(|chunk| chunk.embedding.is_some())
@@ -408,11 +406,10 @@ impl MemvidRetriever {
         );
 
         // Get all chunks with embeddings for semantic comparison
-        let chunks_with_embeddings = self.database.search_chunks("", top_k * 50)?; // Get more chunks for better coverage
-        let valid_chunks: Vec<_> = chunks_with_embeddings
-            .into_iter()
-            .filter(|chunk| chunk.embedding.is_some())
-            .collect();
+        // Every stored chunk is scored. This used to read only the first
+        // `top_k * 50` chunks by id, so in a long memory the newest chunks
+        // could never be found.
+        let valid_chunks = all_chunks;
 
         if valid_chunks.is_empty() {
             return Ok(vec![]);
