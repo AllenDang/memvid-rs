@@ -166,6 +166,24 @@ impl Database {
         Ok(count as usize)
     }
 
+    /// All chunks that have a stored embedding, in id order, for a full
+    /// semantic scan.
+    pub fn embedded_chunks(&self) -> Result<Vec<ChunkMetadata>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, text, source, page, offset, length, frame, embedding FROM chunks WHERE embedding IS NOT NULL ORDER BY id"
+        ).map_err(|e| MemvidError::Storage(format!("Failed to prepare chunk scan: {}", e)))?;
+        let chunks = stmt
+            .query_map([], |row| self.row_to_chunk(row))
+            .map_err(|e| MemvidError::Storage(format!("Failed to scan chunks: {}", e)))?;
+        let mut result = Vec::new();
+        for chunk in chunks {
+            result.push(chunk.map_err(|e| {
+                MemvidError::Storage(format!("Failed to process chunk row: {}", e))
+            })?);
+        }
+        Ok(result)
+    }
+
     /// Search chunks by text content (simple LIKE search)
     pub fn search_chunks(&self, query: &str, limit: usize) -> Result<Vec<ChunkMetadata>> {
         let mut stmt = self.conn.prepare(
@@ -252,4 +270,31 @@ pub struct DatabaseStats {
     pub chunk_count: usize,
     pub frame_count: usize,
     pub file_size_bytes: usize,
+}
+
+#[cfg(test)]
+mod embedded_chunks_tests {
+    use super::*;
+
+    #[test]
+    fn embedded_chunks_returns_every_embedded_chunk_not_a_first_page() {
+        let mut db = Database::memory().unwrap();
+        let chunks: Vec<ChunkMetadata> = (0..1200)
+            .map(|i| ChunkMetadata {
+                id: i,
+                text: format!("chunk {i}"),
+                source: None,
+                page: None,
+                offset: 0,
+                length: 8,
+                frame: Some(i as u32),
+                // One chunk without an embedding is skipped.
+                embedding: if i == 7 { None } else { Some(vec![i as f32, 1.0]) },
+            })
+            .collect();
+        db.insert_chunks(&chunks).unwrap();
+        let all = db.embedded_chunks().unwrap();
+        assert_eq!(all.len(), 1199);
+        assert_eq!(all.last().unwrap().text, "chunk 1199", "the newest chunk is scanned too");
+    }
 }
